@@ -125,6 +125,31 @@ def grouped_matmul_module():
 @pytest.mark.grouped_matmul
 @ascend_only
 @pytest.mark.parametrize(
+    "counts", ((0, 15, 17, 32), (0, 31, 129, 160), (0, 127, 257, 384))
+)
+@pytest.mark.parametrize("group_list_type", (0, 1))
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_grouped_matmul_scheduled_paths(counts, group_list_type, dtype):
+    # Exercise every K1024/N4096 schedule with empty groups and signed inputs.
+    torch.manual_seed(42)
+    x = torch.randn((sum(counts), 1024), device=flag_gems.device, dtype=dtype) * 0.1
+    weight = (
+        torch.randn((len(counts), 1024, 4096), device=flag_gems.device, dtype=dtype)
+        * 0.1
+    )
+    group_list = torch.tensor(counts, device=flag_gems.device, dtype=torch.int64)
+    if group_list_type == 0:
+        group_list = group_list.cumsum(0)
+    expected = _official(x, weight, group_list, group_list_type)
+    actual = flag_gems.grouped_matmul(x, weight, group_list, group_list_type)
+    torch.npu.synchronize()
+    atol = 2e-3 if dtype == torch.float16 else 1e-2
+    torch.testing.assert_close(actual, expected, atol=atol, rtol=2e-3)
+
+
+@pytest.mark.grouped_matmul
+@ascend_only
+@pytest.mark.parametrize(
     "kernel_name", ("_grouped_matmul_nd_kernel", "_grouped_matmul_panel_kernel")
 )
 @pytest.mark.parametrize("group_list_type", (0, 1))

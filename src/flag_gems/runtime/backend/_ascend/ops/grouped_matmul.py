@@ -41,6 +41,10 @@ def _block_indexer(
     num_n_tiles: tl.constexpr,
     BLOCK_THRESHOLD: tl.constexpr,
 ):
+    # Small groups use a direct M-major mapping without the panel GCD loop.
+    if BLOCK_THRESHOLD == 1:
+        return tile_idx_in_gemm % num_m_tiles, tile_idx_in_gemm // num_m_tiles
+
     threshold_n: tl.constexpr = BLOCK_THRESHOLD * num_n_tiles
     full_panel_tasks = num_m_tiles * num_n_tiles // threshold_n * threshold_n
     panel_m = (
@@ -82,6 +86,7 @@ def _grouped_matmul_nd_kernel(
     BLOCK_N: tl.constexpr = 256,
     BLOCK_K: tl.constexpr = 256,
     BLOCK_THRESHOLD: tl.constexpr = 8,
+    ROTATE_MODE: tl.constexpr = 0,
 ):
     total_cores = tl.num_programs(0)
     core_idx = tl.program_id(0)
@@ -124,7 +129,12 @@ def _grouped_matmul_nd_kernel(
             accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
             for k_idx in tl.range(num_k_tiles):
-                rotated_k = ((k_idx + tile_m) % num_k_tiles).to(tl.int64)
+                if ROTATE_MODE == 0:
+                    rotated_k = ((k_idx + tile_m) % num_k_tiles).to(tl.int64)
+                elif ROTATE_MODE == 1:
+                    rotated_k = ((k_idx + tile_n) % num_k_tiles).to(tl.int64)
+                else:
+                    rotated_k = ((k_idx + tile_m + tile_n) % num_k_tiles).to(tl.int64)
                 mask_k = offsets_k < K - rotated_k * BLOCK_K
                 a = tl.load(
                     a_base + rotated_k * BLOCK_K,
@@ -165,6 +175,7 @@ def _grouped_matmul_panel_kernel(
     BLOCK_M: tl.constexpr = 128,
     BLOCK_N: tl.constexpr = 256,
     BLOCK_K: tl.constexpr = 256,
+    ROTATE_MODE: tl.constexpr = 0,
 ):
     total_cores = tl.num_programs(0)
     core_idx = tl.program_id(0)
@@ -211,7 +222,10 @@ def _grouped_matmul_panel_kernel(
             accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
             for k_idx in tl.range(num_k_tiles):
-                rotated_k = ((k_idx + tile_m) % num_k_tiles).to(tl.int64)
+                if ROTATE_MODE == 0:
+                    rotated_k = ((k_idx + tile_m) % num_k_tiles).to(tl.int64)
+                else:
+                    rotated_k = ((k_idx + tile_m + tile_n) % num_k_tiles).to(tl.int64)
                 mask_k = offsets_k < K - rotated_k * BLOCK_K
                 a = tl.load(
                     a_base + rotated_k * BLOCK_K,
@@ -305,7 +319,9 @@ def grouped_matmul(
                 N=n,
                 K=k,
                 GROUP_LIST_TYPE=group_list_type,
-                PANEL_M=8,
+                # Bound the weight-sharing panel and stagger its K traversal.
+                PANEL_M=4,
+                ROTATE_MODE=2,
                 multibuffer=True,
                 unit_flag=True,
                 sync_solver=False,
@@ -317,6 +333,15 @@ def grouped_matmul(
                 if group_list_type == 0 and num_n_tiles >= 16 and average_group_m >= 128
                 else 8
             )
+            rotate_mode = 0
+            # Match the K traversal to the number of rows available per group.
+            if (k, n) == (1024, 4096) and average_group_m < 128:
+                if average_group_m < 64:
+                    block_threshold = 1
+                    rotate_mode = 1
+                else:
+                    block_threshold = 8
+                    rotate_mode = 2
             _grouped_matmul_nd_kernel[(num_cores,)](
                 x,
                 weight,
@@ -327,6 +352,7 @@ def grouped_matmul(
                 K=k,
                 GROUP_LIST_TYPE=group_list_type,
                 BLOCK_THRESHOLD=block_threshold,
+                ROTATE_MODE=rotate_mode,
                 multibuffer=True,
                 unit_flag=True,
                 sync_solver=False,
